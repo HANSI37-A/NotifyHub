@@ -1,0 +1,47 @@
+spring:
+  application:
+    name: notifyhub
+  # With no profile set (local development) run both the API and the worker in one process.
+  profiles:
+    default: api,worker
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/notifyhub}
+    username: ${DB_USERNAME:notifyhub}
+    password: ${DB_PASSWORD:change-me}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate.jdbc.time_zone: UTC
+  flyway:
+    enabled: true
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:notifyhub}
+    password: ${RABBITMQ_PASSWORD:change-me}
+    listener:
+      simple:
+        prefetch: 10
+        concurrency: 2
+        default-requeue-rejected: false
+  mail:
+    host: ${SMTP_HOST:localhost}
+    port: ${SMTP_PORT:1025}
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+  jackson:
+    mapper:
+      accept-case-insensitive-enums: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+
+notifyhub:
+  api-key-pepper: ${API_KEY_PEPPER:dev-pepper-change-me}
+  admin-token: ${BOOTSTRAP_ADMIN_TOKEN:dev-admin-token}
+  mail-from: ${MAIL_FROM:no-reply@notifyhub.local}

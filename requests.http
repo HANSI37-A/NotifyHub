@@ -1,0 +1,54 @@
+### Variables (edit these after step 1 and 2)
+@host = http://localhost:8080
+@adminToken = change-this-admin-token
+@apiKey = PASTE_THE_API_KEY_FROM_STEP_1
+@templateId = PASTE_THE_TEMPLATE_ID_FROM_STEP_2
+
+### 0. Health check
+GET {{host}}/actuator/health
+
+### 1. Create a tenant (returns the API key ONCE - copy it)
+POST {{host}}/admin/tenants
+X-Admin-Token: {{adminToken}}
+Content-Type: application/json
+
+{ "name": "Book Fair Demo" }
+
+### 2. Create an email template
+POST {{host}}/v1/templates
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "name": "booking-confirmation",
+  "channel": "EMAIL",
+  "subject": "Stall {{stall}} confirmed",
+  "body": "Hello {{name}}, your stall {{stall}} is confirmed. See you at the fair!"
+}
+
+### 3. List templates
+GET {{host}}/v1/templates
+X-API-Key: {{apiKey}}
+
+### 4. Send a notification (returns 202 with status QUEUED)
+POST {{host}}/v1/notifications
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "channel": "EMAIL",
+  "recipient": "vendor@example.com",
+  "templateId": "{{templateId}}",
+  "variables": { "name": "Nimal", "stall": "B12" }
+}
+
+### 5. List notifications (filter: ?status=SENT&channel=EMAIL&page=0&size=20)
+GET {{host}}/v1/notifications?page=0&size=20
+X-API-Key: {{apiKey}}
+
+### 6. Get one notification with its delivery attempts (paste an id from step 4 or 5)
+GET {{host}}/v1/notifications/PASTE_NOTIFICATION_ID
+X-API-Key: {{apiKey}}
+
+### 7. Error check: no API key should return 401
+GET {{host}}/v1/notifications
