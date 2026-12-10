@@ -26,6 +26,10 @@ spring:
         prefetch: 10
         concurrency: 2
         default-requeue-rejected: false
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
   mail:
     host: ${SMTP_HOST:localhost}
     port: ${SMTP_PORT:1025}
@@ -45,3 +49,20 @@ notifyhub:
   api-key-pepper: ${API_KEY_PEPPER:dev-pepper-change-me}
   admin-token: ${BOOTSTRAP_ADMIN_TOKEN:dev-admin-token}
   mail-from: ${MAIL_FROM:no-reply@notifyhub.local}
+  retry:
+    # Attempt 1 is immediate. After failed attempt n, wait delays[n-1]. Needs max-attempts - 1 delays.
+    max-attempts: 5
+    delays: 10s,1m,5m,15m
+  rate-limit:
+    enabled: true
+    capacity: 100
+    refill-per-second: 50
+  webhook:
+    timeout: 5s
+    # Development and tests only. Keep both false in production.
+    allow-insecure: false
+    allow-private-addresses: false
+  sweeper:
+    interval-ms: 30000
+    stuck-after-seconds: 120
+    batch-size: 50

@@ -1,5 +1,8 @@
 package com.notifyhub.config;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.notifyhub.ratelimit.RateLimitFilter;
+import com.notifyhub.ratelimit.RedisTokenBucket;
 import com.notifyhub.security.AdminTokenFilter;
 import com.notifyhub.security.ApiKeyAuthFilter;
 import com.notifyhub.security.JsonAuthEntryPoint;
@@ -20,6 +23,9 @@ public class SecurityConfig {
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
                                                    TenantService tenantService,
                                                    NotifyHubProperties properties,
+                                                   RateLimitProperties rateLimitProperties,
+                                                   RedisTokenBucket tokenBucket,
+                                                   ObjectMapper objectMapper,
                                                    JsonAuthEntryPoint entryPoint) throws Exception {
         http
                 .csrf(csrf -> csrf.disable())
@@ -34,7 +40,10 @@ public class SecurityConfig {
                         .requestMatchers("/v1/**").hasRole("TENANT")
                         .anyRequest().denyAll())
                 .addFilterBefore(new ApiKeyAuthFilter(tenantService), UsernamePasswordAuthenticationFilter.class)
-                .addFilterBefore(new AdminTokenFilter(properties), UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(new AdminTokenFilter(properties), UsernamePasswordAuthenticationFilter.class)
+                // Must come after the API-key filter: it needs to know which tenant is calling.
+                .addFilterAfter(new RateLimitFilter(tokenBucket, rateLimitProperties, objectMapper),
+                        ApiKeyAuthFilter.class);
         return http.build();
     }
 
