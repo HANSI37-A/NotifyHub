@@ -25,11 +25,14 @@ spring:
       simple:
         prefetch: 10
         concurrency: 2
+        max-concurrency: 8   # the listener scales up under load
         default-requeue-rejected: false
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      repositories:
+        enabled: false   # Redis is used only for rate limiting, not for Spring Data repositories
   mail:
     host: ${SMTP_HOST:localhost}
     port: ${SMTP_PORT:1025}
@@ -44,6 +47,14 @@ management:
     web:
       exposure:
         include: health,info,prometheus
+  metrics:
+    tags:
+      application: notifyhub
+    distribution:
+      # Publishes histogram buckets so Grafana can compute p95 latency.
+      percentiles-histogram:
+        http.server.requests: true
+        notifications.delivery.duration: true
 
 notifyhub:
   api-key-pepper: ${API_KEY_PEPPER:dev-pepper-change-me}

@@ -52,7 +52,9 @@ import org.testcontainers.utility.DockerImageName;
         "notifyhub.webhook.allow-private-addresses=true",
         // The mocked JavaMailSender is not a JavaMailSenderImpl, so Actuator's mail health check
         // would fail to start ("Beans must not be empty").
-        "management.health.mail.enabled=false"
+        "management.health.mail.enabled=false",
+        // The idempotency race test deliberately triggers unique-key violations; keep the log readable.
+        "logging.level.org.hibernate.engine.jdbc.spi.SqlExceptionHelper=OFF"
 })
 abstract class IntegrationTestBase {
 
@@ -114,18 +116,8 @@ abstract class IntegrationTestBase {
 
     protected void awaitStatus(UUID notificationId, NotificationStatus expected) {
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
-                assertEquals(expected, statusOf(notificationId)));
-    }
-
-    private Object statusOf(UUID notificationId) {
-        Notification notification = notificationRepository.findById(notificationId).orElseThrow();
-        try {
-            var statusField = notification.getClass().getDeclaredField("status");
-            statusField.setAccessible(true);
-            return statusField.get(notification);
-        } catch (ReflectiveOperationException exception) {
-            throw new IllegalStateException("Notification status field is unavailable", exception);
-        }
+                assertEquals(expected,
+                        notificationRepository.findById(notificationId).orElseThrow().getStatus()));
     }
 
     protected List<DeliveryAttempt> attemptsOf(UUID notificationId) {
