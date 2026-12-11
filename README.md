@@ -1,205 +1,286 @@
 # NotifyHub
 
-![CI](https://github.com/<your-github-user>/<your-repo>/actions/workflows/ci.yml/badge.svg)
+NotifyHub is an event-driven, multi-tenant notification platform. Client applications submit notification requests over a REST API; NotifyHub persists them in PostgreSQL, publishes delivery jobs to RabbitMQ after the database transaction commits, and delivers **Email** and signed **Webhook** notifications asynchronously via background workers.
 
-Event-driven notification platform. Apps call one API; NotifyHub queues the message in RabbitMQ and background workers deliver it. This is the **Week 2** version: everything from Week 1 plus retries with backoff, a dead-letter queue with replay, a stuck-message sweeper, idempotency keys, Redis rate limiting, a signed webhook channel with SSRF protection, and custom metrics. The dashboard and CI/CD come in Week 3.
+It also includes a **Next.js web dashboard** (`dashboard/`) for inspecting notification statuses, delivery attempt timelines, templates, and webhook endpoints, as well as a **Prometheus + Grafana** monitoring stack and **k6** load tests.
 
-## Prerequisites
+---
 
-- JDK 21 or newer (JDK 21 LTS recommended), Maven 3.9+ (or run the project from IntelliJ IDEA, which bundles Maven)
-- Docker Desktop (Docker Compose v2)
-- Optional: VS Code REST Client or IntelliJ HTTP client to run `requests.http`
+## Tech Stack & Tools
 
-## Run locally (recommended for development)
+| Tool / Component | Role in NotifyHub |
+|---|---|
+| **Java 21 & Spring Boot 3.4.5** | Backend API and background worker (`api` and `worker` Spring profiles) |
+| **PostgreSQL 16 & Flyway** | Persistent storage for tenants, API keys, templates, webhook endpoints, notifications, and delivery attempts (`V1__init.sql`) |
+| **RabbitMQ 3.13** | Message broker routing `email` and `webhook` jobs, TTL-based retry queues, and the dead-letter queue (`notifications.dlq`) |
+| **Redis 7** | Atomic per-tenant token bucket rate limiting via Lua script (`RedisTokenBucket`) |
+| **Mailpit** | Local fake SMTP server (`1025`) and web inbox (`8025`) for testing email delivery |
+| **Mustache (`compiler`)** | Renders notification `subject` and `body` templates with request variables |
+| **Next.js 15 (App Router) & TypeScript** | Web dashboard (`dashboard/`) with strict TypeScript and server-side `/api/*` proxy routes |
+| **Tailwind CSS, TanStack Query, Recharts, Zod** | Dashboard styling, 5-second polling & caching, status bar chart, and runtime API response validation |
+| **Prometheus & Grafana** | Metrics scraping (`/actuator/prometheus`, RabbitMQ `15692`) and provisioned **NotifyHub overview** dashboard (`3001`) |
+| **k6** | Load testing (`load-tests/create-notification.js`) against `POST /v1/notifications` |
+| **Testcontainers & JUnit 5** | Integration tests spinning up real PostgreSQL, RabbitMQ, and Redis Docker containers |
+| **Vitest & Testing Library** | Frontend component tests for `StatusBadge`, `AttemptTimeline`, and `ReplayButton` |
+| **GitHub Actions** | CI pipeline (`.github/workflows/ci.yml`) running backend tests, dashboard lint/test/build, and Docker image builds |
 
-```bash
-cp .env.example .env                                   # first time only
-docker compose up -d postgres rabbitmq redis mailpit   # infrastructure only
-cd backend
-mvn spring-boot:run                                    # runs API + worker in one process
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  User["Browser / Client"] -->|"Port 3000 (httpOnly cookie)"| Dash["Next.js Dashboard (dashboard/)"]
+  Dash -->|"/api/* proxy (X-API-Key)"| API["Spring Boot API (:8080)"]
+  Client["API Client"] -->|"X-API-Key / X-Admin-Token"| API
+
+  API -->|"Token bucket check"| Redis["Redis 7 (:6379)"]
+  API -->|"Save notification"| PG["PostgreSQL 16 (:5432)"]
+  API -->|"AFTER_COMMIT publish"| RMQ["RabbitMQ (:5672)"]
+
+  RMQ -->|"notifications.email / webhook"| Worker["Spring Boot Worker"]
+  Worker -->|"Update status & attempts"| PG
+  Worker -->|"Email"| Mailpit["Mailpit SMTP (:1025)"]
+  Worker -->|"Signed HTTP POST"| Hook["External Webhook"]
+  Worker -->|"On failure (TTL queue)"| RMQ
+  Worker -->|"Exhausted retries"| DLQ["notifications.dlq"]
+
+  Prom["Prometheus (:9090)"] -->|"Scrape :8080 & :15692"| API
+  Prom -->|"Scrape RabbitMQ"| RMQ
+  Grafana["Grafana (:3001)"] --> Prom
 ```
 
-The API listens on http://localhost:8080. Defaults in `application.yml` point at localhost, so no extra environment variables are needed.
+### How It Works
 
-| URL | What |
-|---|---|
-| http://localhost:8080/swagger-ui.html | API docs |
-| http://localhost:8080/actuator/health | Health |
-| http://localhost:8025 | Mailpit inbox (see delivered emails) |
-| http://localhost:15672 | RabbitMQ UI (user and password from `.env`) |
+1. **Tenant & Auth**: An admin creates a tenant via `POST /admin/tenants` (`X-Admin-Token`). NotifyHub generates an API key, hashes it with a pepper (`API_KEY_PEPPER`), and returns the raw key once. Tenant endpoints (`/v1/**`) authenticate via `X-API-Key` in `ApiKeyAuthFilter`.
+2. **Rate Limiting**: `RateLimitFilter` runs after `ApiKeyAuthFilter` and checks a per-tenant token bucket in Redis (`RedisTokenBucket`). Exceeding the limit returns `429` with `Retry-After`. If Redis is unavailable, the limiter fails open.
+3. **Notification Ingestion & Idempotency**: `NotificationController` delegates to `NotificationService` and `NotificationWriter`. If an `Idempotency-Key` header is supplied, a unique index `(tenant_id, idempotency_key)` prevents duplicate sends; repeating the same request returns `200 OK` with `Idempotent-Replayed: true`, while reusing the key with different data returns `409 Conflict`.
+4. **Transactional Outbox Event**: `NotificationWriter` flushes the `QUEUED` row to PostgreSQL and publishes a Spring `NotificationCreatedEvent`. `NotificationPublisher` listens with `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)` so messages are only sent to RabbitMQ after the DB commit succeeds.
+5. **Delivery & Retries**:
+   - `EmailConsumer` and `WebhookConsumer` listen on `notifications.email` and `notifications.webhook`.
+   - `DeliveryService` loads the template, renders it with `TemplateRenderer` (Mustache), and delegates to `EmailSender` or `WebhookSender`.
+   - On failure, `RetryPolicy` schedules a retry through a per-delay RabbitMQ TTL exchange/queue (`notifications.retry.<ms>ms`) that dead-letters back to `notifications.exchange` with the original routing key.
+   - When `max-attempts` is exhausted, status becomes `FAILED` and the message moves to `notifications.dlq`. A `FAILED` notification can be replayed via `POST /v1/notifications/{id}/retry`.
+6. **Stuck-Message Sweeper**: `StuckNotificationSweeper` runs on a schedule (every 30s by default) using `SELECT ... FOR UPDATE SKIP LOCKED` to republish `QUEUED` or stale `RETRYING` notifications if RabbitMQ was down during initial publish.
 
-## Run everything in containers
+---
 
-```bash
+## Key Design Decisions
+
+- **Profiles (`api` & `worker`)**: Run together in one process for local development (`default: api,worker`), or separately in Docker (`api` on `8080`, `worker` on `8081`).
+- **Webhook Security**:
+  - `HmacSigner` signs payloads with `X-NotifyHub-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`.
+  - `SsrfGuard` enforces `https://` (unless `allow-insecure=true` in dev/test), rejects embedded credentials, blocks loopback/private/link-local/reserved IPs, and disables HTTP redirects.
+  - Webhook secrets are returned once on creation and never exposed in list endpoints or the dashboard.
+- **Dashboard Security (BFF Pattern)**: The Next.js dashboard never exposes the tenant API key to browser JavaScript. Login (`POST /api/auth/login`) validates the key against `GET /v1/templates` and stores it in an `httpOnly`, `sameSite=strict` cookie. All browser requests go to `/api/*` Next.js route handlers, which attach `X-API-Key` server-side.
+
+---
+
+## Project Structure
+
+```text
+notifyhub/
+├── .github/workflows/ci.yml   # CI: backend tests, dashboard lint/test/build, Docker build
+├── backend/                   # Spring Boot 3.4.5 application (Java 21, Maven)
+│   ├── src/main/java/com/notifyhub/
+│   │   ├── common/            # ApiError, GlobalExceptionHandler, exceptions, PageResponse
+│   │   ├── config/            # RabbitConfig, SecurityConfig, OpenApiConfig, *Properties
+│   │   ├── delivery/          # ChannelSender, DeliveryService, EmailSender, WebhookSender
+│   │   ├── messaging/         # EmailConsumer, WebhookConsumer, NotificationPublisher, RetryPolicy, Sweeper
+│   │   ├── metrics/           # NotificationMetrics (Micrometer counters & timers)
+│   │   ├── notification/      # Notification, DeliveryAttempt, NotificationService, Writer, Controller
+│   │   ├── ratelimit/         # RedisTokenBucket, RateLimitFilter
+│   │   ├── security/          # ApiKeyAuthFilter, AdminTokenFilter, JsonAuthEntryPoint
+│   │   ├── template/          # Template, TemplateRenderer, TemplateService, TemplateController
+│   │   ├── tenant/            # Tenant, ApiKey, ApiKeyHasher, TenantService, AdminController
+│   │   └── webhook/           # WebhookEndpoint, HmacSigner, SsrfGuard, WebhookEndpointController
+│   └── src/main/resources/
+│       ├── application.yml
+│       └── db/migration/V1__init.sql
+├── dashboard/                 # Next.js 15 web dashboard (port 3000)
+│   ├── src/app/               # /login, /overview, /notifications, /notifications/[id], /templates, /webhooks, /api/*
+│   ├── src/components/        # AppShell, StatusBadge, AttemptTimeline, ReplayButton, ToastProvider
+│   └── src/lib/               # Zod schemas, server proxy helper, client API wrapper
+├── infra/
+│   ├── prometheus/            # prometheus.yml scrape config
+│   └── grafana/               # Provisioned Prometheus datasource & NotifyHub overview dashboard
+├── load-tests/                # k6 load test script (create-notification.js)
+├── docker-compose.yml         # Postgres, RabbitMQ, Redis, Mailpit, API, Worker, Prometheus, Grafana
+├── requests.http              # Step-by-step HTTP requests for manual testing
+└── .env.example               # Sample environment variables
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **JDK 21+** and **Maven 3.9+**
+- **Node.js 20+** and **npm 10+**
+- **Docker Desktop** (Docker Compose v2)
+
+### 1. Start Infrastructure
+
+```powershell
+cp .env.example .env                                   # first time only
+docker compose up -d postgres rabbitmq redis mailpit
+```
+
+### 2. Run the Backend (`http://localhost:8080`)
+
+```powershell
+cd backend
+mvn spring-boot:run
+```
+
+### 3. Run the Dashboard (`http://localhost:3000`)
+
+```powershell
+cd dashboard
+npm install
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) and sign in with a tenant API key.
+
+### 4. Run Everything in Docker (Optional)
+
+```powershell
 docker compose up --build
 ```
 
-This starts `api` (port 8080) and `worker` (management port 8081) as separate containers from the same image.
+### Useful Local URLs
 
-## Try it
+| URL | Purpose |
+|---|---|
+| `http://localhost:3000` | NotifyHub Web Dashboard |
+| `http://localhost:8080/swagger-ui.html` | OpenAPI / Swagger UI |
+| `http://localhost:8080/actuator/health` | Health check |
+| `http://localhost:8080/actuator/prometheus` | Prometheus metrics |
+| `http://localhost:8025` | Mailpit web inbox |
+| `http://localhost:15672` | RabbitMQ management UI |
+| `http://localhost:9090` | Prometheus UI (with `--profile monitoring`) |
+| `http://localhost:3001` | Grafana UI (`admin` / `admin`, with `--profile monitoring`) |
 
-Open `requests.http` and run steps 0 to 6 in order, or use curl:
+---
 
-```bash
-# 1. create a tenant (copy the apiKey from the response)
-curl -s -X POST localhost:8080/admin/tenants -H 'X-Admin-Token: change-this-admin-token' -H 'Content-Type: application/json' -d '{"name":"Demo"}'
+## Testing Commands
 
-# 2. create a template (copy the id)
-curl -s -X POST localhost:8080/v1/templates -H 'X-API-Key: <apiKey>' -H 'Content-Type: application/json' -d '{"name":"hello","channel":"EMAIL","subject":"Hi {{name}}","body":"Stall {{stall}} confirmed"}'
+### Backend Tests (Unit + Testcontainers Integration)
 
-# 3. send a notification
-curl -s -X POST localhost:8080/v1/notifications -H 'X-API-Key: <apiKey>' -H 'Content-Type: application/json' -d '{"channel":"EMAIL","recipient":"vendor@example.com","templateId":"<templateId>","variables":{"name":"Nimal","stall":"B12"}}'
+Docker must be running for the PostgreSQL, RabbitMQ, and Redis Testcontainers integration tests:
 
-# 4. check the status (QUEUED -> PROCESSING -> SENT)
-curl -s localhost:8080/v1/notifications/<notificationId> -H 'X-API-Key: <apiKey>'
-```
-
-Then open Mailpit (http://localhost:8025) to see the email.
-
-## Tests
-
-```bash
+```powershell
 cd backend
 mvn test
 ```
 
-`TemplateRendererTest` and `ApiKeyHasherTest` need nothing. `NotificationFlowIntegrationTest` starts PostgreSQL and RabbitMQ with Testcontainers, so Docker must be running.
+- **Unit tests**: `ApiKeyHasherTest`, `TemplateRendererTest`, `HmacSignerTest`, `RetryPolicyTest`, `SsrfGuardTest`, `NotificationMetricsTest`
+- **Integration tests**: `DeliveryFlowIntegrationTest`, `IdempotencyIntegrationTest`, `RedisTokenBucketIntegrationTest`, `ReliabilityIntegrationTest`, `WebhookIntegrationTest`
 
-## Project layout
-
-```
-backend/src/main/java/com/notifyhub/
-  config/        RabbitConfig, SecurityConfig, OpenApiConfig, NotifyHubProperties
-  common/        error format, exceptions, PageResponse
-  security/      API-key filter, admin-token filter, 401 handler
-  tenant/        tenants, API keys, hashing, POST /admin/tenants
-  template/      templates, Mustache renderer, /v1/templates
-  notification/  entities, service, /v1/notifications
-  messaging/     message, AFTER_COMMIT publisher, email consumer
-  delivery/      ChannelSender interface, EmailSender, DeliveryService
-```
-
-## Profiles
-
-- `api`: HTTP endpoints and publishing
-- `worker`: RabbitMQ consumers and delivery
-- No profile set (local development): both run in one process.
-
-## Week 2: reliability
-
-### How a failure is handled
-
-```
-attempt fails
-  |-- attempts left?  yes -> status RETRYING -> notifications.retry.<delay> (TTL queue)
-  |                                              \-- after the TTL -> back to the channel queue
-  \-- no attempts left -> status FAILED -> notifications.dlq (dead-letter queue)
-                                              \-- POST /v1/notifications/{id}/retry replays it
-```
-
-Defaults: 5 attempts, waiting 10s, 1m, 5m, 15m between them. Configure with `notifyhub.retry.max-attempts`
-and `notifyhub.retry.delays` (or the environment variables `NOTIFYHUB_RETRY_MAX_ATTEMPTS` and
-`NOTIFYHUB_RETRY_DELAYS`). `delays` needs `max-attempts - 1` entries.
-
-### Other Week 2 features
-
-- **Sweeper:** every 30 seconds, republishes notifications stuck in QUEUED (or RETRYING for too long), which happens if RabbitMQ was down at publish time.
-- **Idempotency:** send an `Idempotency-Key` header. Repeating the same request returns the original notification (HTTP 200, header `Idempotent-Replayed: true`). Reusing the key for a different request returns 409.
-- **Rate limiting:** a Redis token bucket per tenant (default burst 100, refill 50 per second). Over the limit returns 429 with `Retry-After`. If Redis is down the limiter allows requests (fails open).
-- **Webhooks:** register an endpoint, then send notifications with `channel: WEBHOOK` and `recipient: <endpoint id>`. Each request is signed: `X-NotifyHub-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`. Receivers should reject timestamps older than 5 minutes.
-- **SSRF guard:** webhook URLs must be https and must not resolve to private, loopback, link-local or cloud-metadata addresses. Redirects are never followed.
-- **Metrics:** `/actuator/prometheus` exposes `notifications_created_total`, `notifications_delivered_total{result}`, `notifications_retried_total`, `notifications_dead_lettered_total`, `notifications_delivery_duration_seconds`.
-
-### Demo: watch the retry and the dead-letter queue
+Run only unit tests:
 
 ```powershell
-docker compose stop mailpit                          # emails now fail
-$env:NOTIFYHUB_RETRY_MAX_ATTEMPTS = "3"
-$env:NOTIFYHUB_RETRY_DELAYS = "2s,4s"                # fast retries for the demo
-mvn spring-boot:run                                  # in the backend folder
+cd backend
+mvn test "-Dtest=ApiKeyHasherTest,TemplateRendererTest,HmacSignerTest,RetryPolicyTest,SsrfGuardTest,NotificationMetricsTest"
 ```
 
-Send a notification (`requests.http` step 4). Watch its status go QUEUED, PROCESSING, RETRYING, PROCESSING, RETRYING, PROCESSING, FAILED, and open http://localhost:15672 to see one message in `notifications.dlq`. Then:
+### Dashboard Tests, Lint & Build
 
 ```powershell
-docker compose start mailpit
-# POST /v1/notifications/<id>/retry  (requests.http step 10) -> the status becomes SENT
+cd dashboard
+npm run lint     # ESLint
+npm test         # Vitest + Testing Library
+npm run build    # TypeScript type check + Next.js production build
 ```
 
-### Configuration reference
+### Manual API Walkthrough
 
-| Property | Default | Meaning |
-|---|---|---|
-| `notifyhub.retry.max-attempts` | 5 | Total attempts per notification |
-| `notifyhub.retry.delays` | 10s,1m,5m,15m | Wait after each failed attempt |
-| `notifyhub.rate-limit.enabled` | true | Turn the limiter on or off |
-| `notifyhub.rate-limit.capacity` | 100 | Burst size per tenant |
-| `notifyhub.rate-limit.refill-per-second` | 50 | Sustained requests per second per tenant |
-| `notifyhub.webhook.timeout` | 5s | Connect and request timeout |
-| `notifyhub.webhook.allow-insecure` | false | Allow http URLs (dev only) |
-| `notifyhub.webhook.allow-private-addresses` | false | Allow localhost and private IPs (dev only) |
-| `notifyhub.sweeper.interval-ms` | 30000 | How often the sweeper runs |
-| `notifyhub.sweeper.stuck-after-seconds` | 120 | Age before a QUEUED notification is republished |
+Use `requests.http` or `curl`:
 
-### Tests
+```bash
+# 1. Create a tenant (copy the returned apiKey)
+curl -s -X POST localhost:8080/admin/tenants \
+  -H 'X-Admin-Token: dev-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Demo"}'
 
-`mvn test` runs everything. The integration tests share one PostgreSQL, RabbitMQ and Redis started by Testcontainers (Docker must be running) and cover: retry then success, retries exhausted into the DLQ then replay, the sweeper, idempotency (including 8 concurrent requests), signed webhook delivery with a retry, and the Redis token bucket.
+# 2. Create a template (copy the returned id)
+curl -s -X POST localhost:8080/v1/templates \
+  -H 'X-API-Key: <apiKey>' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"hello","channel":"EMAIL","subject":"Hi {{name}}","body":"Stall {{stall}} confirmed"}'
 
-### Known limitations
+# 3. Queue a notification (returns 202 Accepted)
+curl -s -X POST localhost:8080/v1/notifications \
+  -H 'X-API-Key: <apiKey>' \
+  -H 'Content-Type: application/json' \
+  -d '{"channel":"EMAIL","recipient":"vendor@example.com","templateId":"<templateId>","variables":{"name":"Nimal","stall":"B12"}}'
 
-- Failed authentication attempts are not rate limited yet (only authenticated tenants are).
-- The SSRF check resolves DNS before sending, but the HTTP client resolves again on connect (DNS-rebinding risk). Production systems pin the resolved IP or use an egress proxy.
-- Webhook secrets are stored unencrypted in the database. Encrypt them at rest in production.
-- Delivery is at-least-once. A crash between sending and saving SENT can cause one duplicate send.
+# 4. Check status & delivery attempts
+curl -s localhost:8080/v1/notifications/<notificationId> -H 'X-API-Key: <apiKey>'
+```
 
-## Week 3 (part 1): CI, monitoring and load testing
+---
 
-### Continuous integration
+## Monitoring & Load Testing (k6)
 
-`.github/workflows/ci.yml` runs on every push and pull request: it builds and tests the backend with Java 21 (including the Testcontainers integration tests), builds the Docker image, and on `main` publishes the image to GitHub Container Registry. Dependabot (`.github/dependabot.yml`) opens weekly update PRs for Maven, Docker and GitHub Actions. Replace the badge placeholders at the top of this file with your GitHub user and repository name.
-
-### Monitoring with Prometheus and Grafana
+Start the monitoring profile:
 
 ```powershell
-docker compose up -d postgres rabbitmq redis mailpit        # infrastructure
-cd backend; mvn spring-boot:run                              # the app, in another terminal
 docker compose --profile monitoring up -d prometheus grafana
 ```
 
-- Grafana: http://localhost:3001 (user `admin`, password `admin` unless `GF_SECURITY_ADMIN_PASSWORD` is set). The **NotifyHub overview** dashboard is provisioned automatically under the NotifyHub folder.
-- Prometheus: http://localhost:9090, then Status, then Targets. `notifyhub-local` should be UP while the app runs on your machine (`notifyhub-api` and `notifyhub-worker` are for container mode and show DOWN otherwise, which is normal).
-- The dashboard shows success rate, throughput, retries, dead letters, queue depth, delivery p95, API p95, API status codes and JVM heap.
-- RabbitMQ panels need the `rabbitmq_prometheus` plugin. Check http://localhost:15692/metrics. If it does not load, enable the plugin and restart RabbitMQ.
-- `/actuator/**` is open for convenience. In production, keep it on an internal network or protect it.
-
-### Load test (k6)
-
-Start the app with a higher rate limit so the limiter does not answer 429:
+Start the backend with a raised rate limit so k6 does not hit `429`:
 
 ```powershell
+cd backend
 $env:NOTIFYHUB_RATE_LIMIT_CAPACITY = "5000"
 $env:NOTIFYHUB_RATE_LIMIT_REFILL_PER_SECOND = "2000"
 mvn spring-boot:run
 ```
 
-Then, in another terminal (no k6 install needed, uses Docker):
+Run k6 via Docker (no local k6 install required):
 
 ```powershell
-docker run --rm -i -v ${PWD}/load-tests:/scripts -e BASE_URL=http://host.docker.internal:8080 -e RATE=50 -e DURATION=30s grafana/k6 run /scripts/create-notification.js
+docker run --rm -i --add-host=host.docker.internal:host-gateway -v ${PWD}/load-tests:/scripts -e BASE_URL=http://host.docker.internal:8080 -e RATE=50 -e DURATION=30s grafana/k6 run /scripts/create-notification.js
 ```
 
-Watch the Grafana dashboard while it runs. k6 prints the request rate and p95 latency, and at the end the number of notifications in each status (QUEUED, SENT, FAILED, ...). Record your numbers here:
+### Recorded Load Test Results
 
 | Run | Rate | Duration | API p95 | Error rate | Sent after drain | Notes |
 |---|---|---|---|---|---|---|
-| 1 | 50/s | 30s | ? | ? | ? | |
+| 1 | 50/s | 30s | 25.08ms | 0.00% | 510 / 1500 | 984 QUEUED, 7 PROCESSING after 20s drain (worker drains at ~10/s) |
+| 2 | 100/s | 30s | 20.69ms | 0.00% | 0 / 3001 | 3001 QUEUED after 20s drain (queue still draining from run 1) |
+| 3 | 200/s | 30s | 42.36ms | 0.00% | 0 / 5984 | 5984 QUEUED after 20s drain; 17 dropped iterations; p95 still well under 500ms |
 
-### Project layout additions
+---
 
-```
-.github/workflows/ci.yml     CI pipeline
-.github/dependabot.yml       dependency update PRs
-infra/prometheus/            Prometheus scrape config
-infra/grafana/               provisioned datasource and the NotifyHub dashboard
-load-tests/                  k6 scripts
-```
+## Configuration Reference
+
+| Property | Env Var | Default | Description |
+|---|---|---|---|
+| `notifyhub.api-key-pepper` | `API_KEY_PEPPER` | `dev-pepper-change-me` | Pepper used when hashing API keys |
+| `notifyhub.admin-token` | `BOOTSTRAP_ADMIN_TOKEN` | `dev-admin-token` | Token for `/admin/**` |
+| `notifyhub.mail-from` | `MAIL_FROM` | `no-reply@notifyhub.local` | Sender address for emails |
+| `notifyhub.retry.max-attempts` | `NOTIFYHUB_RETRY_MAX_ATTEMPTS` | `5` | Total delivery attempts before DLQ |
+| `notifyhub.retry.delays` | `NOTIFYHUB_RETRY_DELAYS` | `10s,1m,5m,15m` | Wait after each failed attempt |
+| `notifyhub.rate-limit.enabled` | `NOTIFYHUB_RATE_LIMIT_ENABLED` | `true` | Enable Redis token bucket limiter |
+| `notifyhub.rate-limit.capacity` | `NOTIFYHUB_RATE_LIMIT_CAPACITY` | `100` | Burst capacity per tenant |
+| `notifyhub.rate-limit.refill-per-second` | `NOTIFYHUB_RATE_LIMIT_REFILL_PER_SECOND` | `50` | Sustained req/s per tenant |
+| `notifyhub.webhook.timeout` | `NOTIFYHUB_WEBHOOK_TIMEOUT` | `5s` | Webhook connect & request timeout |
+| `notifyhub.webhook.allow-insecure` | `NOTIFYHUB_WEBHOOK_ALLOW_INSECURE` | `false` | Allow `http://` webhook URLs (dev/test only) |
+| `notifyhub.webhook.allow-private-addresses` | `NOTIFYHUB_WEBHOOK_ALLOW_PRIVATE_ADDRESSES` | `false` | Allow private/loopback webhook IPs (dev/test only) |
+| `notifyhub.sweeper.interval-ms` | — | `30000` | Sweeper polling interval |
+| `notifyhub.sweeper.stuck-after-seconds` | — | `120` | Age before `QUEUED` rows are republished |
+| `NOTIFYHUB_API_URL` *(dashboard)* | `NOTIFYHUB_API_URL` | `http://localhost:8080` | Backend base URL used by Next.js `/api/*` routes |
+
+---
+
+## Known Limitations
+
+- Failed authentication attempts are not rate-limited (only authenticated tenants are).
+- `SsrfGuard` resolves DNS before sending, while `HttpClient` resolves again on connect (theoretical DNS-rebinding window; production deployments should pin resolved IPs or use an egress proxy).
+- Webhook signing secrets are stored unencrypted in PostgreSQL (encrypt at rest in production).
+- Delivery is at-least-once: a crash between sending and persisting `SENT` can result in one duplicate delivery.

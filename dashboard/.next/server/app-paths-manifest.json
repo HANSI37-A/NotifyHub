@@ -1,0 +1,11 @@
+{
+  "/api/auth/login/route": "app/api/auth/login/route.js",
+  "/api/notifications/route": "app/api/notifications/route.js",
+  "/api/templates/route": "app/api/templates/route.js",
+  "/api/webhooks/route": "app/api/webhooks/route.js",
+  "/login/page": "app/login/page.js",
+  "/overview/page": "app/overview/page.js",
+  "/notifications/page": "app/notifications/page.js",
+  "/templates/page": "app/templates/page.js",
+  "/webhooks/page": "app/webhooks/page.js"
+}
