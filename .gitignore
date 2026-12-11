@@ -5,3 +5,8 @@ target/
 .vscode/
 node_modules/
 .DS_Store
+
+# Next.js
+.next/
+out/
+
