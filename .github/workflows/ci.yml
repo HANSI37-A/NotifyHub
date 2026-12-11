@@ -24,6 +24,9 @@ jobs:
           java-version: '21'
           cache: maven
 
+      - name: Make Testcontainers compatible with the runner's newer Docker
+        run: echo "api.version=1.44" >> ~/.docker-java.properties
+
       # Runs unit tests and the Testcontainers integration tests (Docker is available on the runner).
       - name: Build and test
         run: mvn -B -ntp verify
