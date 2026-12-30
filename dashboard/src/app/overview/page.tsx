@@ -53,7 +53,7 @@ export default function OverviewPage() {
       );
       return counts;
     },
-    refetchInterval: 5000,
+    refetchInterval: 15000,
   });
 
   const total = data ? data.reduce((sum, item) => sum + item.count, 0) : 0;

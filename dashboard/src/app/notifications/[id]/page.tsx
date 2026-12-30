@@ -24,7 +24,7 @@ export default function NotificationDetailPage() {
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["notification-detail", id],
     queryFn: () => fetchNotificationDetail(id),
-    refetchInterval: 5000,
+    refetchInterval: 15000,
   });
 
   const replayMutation = useMutation({

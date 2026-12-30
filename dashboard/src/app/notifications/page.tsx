@@ -35,7 +35,7 @@ export default function NotificationsPage() {
         page,
         size,
       }),
-    refetchInterval: 5000,
+    refetchInterval: 15000,
   });
 
   return (

@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { QueryProvider } from "@/components/QueryProvider";
 import { ToastProvider } from "@/components/ToastProvider";
+
+// @ts-ignore Next.js handles global CSS imports at build time.
 import "./globals.css";
 
 export const metadata: Metadata = {
